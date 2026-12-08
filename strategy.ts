@@ -7,19 +7,22 @@
 // must match, so all arithmetic below is exact bigint math.
 //
 // Idea: fresh pump.fun coins either catch a bid early or fade, and the
-// move is fast. Latency kills momentum-chasing: a fill lands 2 slots
-// after the decision, by which time the spike is over. So this bot buys
-// every fresh coin at birth, when the tape is quiet and the fill lands
-// near the bottom, and lets a trailing stop do all the exiting: once a
-// position peaks +20% over cost, it sells 15% off the peak, banking the
-// rare 5-10x runners that pay for the many small losers. There is no
-// take-profit (it would cap the runners) and no stop-loss (offline
-// testing showed it cuts runners during dips). Flat positions are given
-// up after a max-hold clock so the 5 position slots keep turning over.
+// move is fast. The fill lands 2 slots after the decision, so chasing
+// the first tick is hopeless — but a coin that already ran +30% over its
+// first print keeps running far more often than one that merely appears
+// (on the dev data, 38% of them complete, vs under 1% of flat coins).
+// So the bot buys only proven runners, one buy per coin, and exits fast
+// with a tight take-profit (+12%), a stop-loss (-10%) and a short
+// max-hold clock (150 slots), because these coins whipsaw hard and a
+// wide exit just gives the gains back. The book is capped at 24 round
+// trips: the per-trade edge after fees is thin, and hundreds of flips
+// would grind it into a certain loss, while a small selective book
+// keeps the variance a top-3 prize needs — and still clears the
+// 20-coin guardrail with room for failed or rejected orders.
 //
 // Fees make small trades pointless: a round trip costs ~1.25% of value per
 // side in curve fees plus a flat 105,000-lamport tx fee per order, so the
-// minimum buy is 0.01 SOL and the take-profit is set well above the
+// minimum buy is 0.01 SOL and the take-profit is set above the
 // round-trip cost. With hundreds of fresh coins in a 6h window there is
 // no need to re-enter the same mint.
 
@@ -33,17 +36,26 @@ import {
   type SellInput,
 } from './vendor/makefun-bot.ts';
 
-// Entry: buy every fresh coin at birth. The data says latency kills
-// momentum-chasing (a 2-slot fill turns a +7% edge into -2%), but buying
-// at birth lands the fill near the bottom on a quiet tape, and the
-// trailing stop then banks the runners. No gain filter, no trade-count
-// filter: the only gate is that the curve holds enough real SOL for the
-// per-batch size cap to allow a 0.01 SOL buy.
+// Entry: only coins that already ran. The dev data says a coin that
+// reaches +30% over its first print keeps running far more often than
+// one that merely appears (38% of them complete, vs under 1% of flat
+// coins), and buying at birth mostly buys noise that bleeds out. The
+// fill lands 2 slots after the decision, so the entry bar is set where
+// the move is already proven, not where it might start.
+//
+// The book is deliberately small: at most MAX_TRADES round trips. On the
+// dev sample every rule's per-trade edge after fees is slightly
+// negative, and hundreds of flips would grind that edge into a certain
+// loss; a small book of the most selective setups keeps the variance
+// that a top-3 prize needs, while still clearing the 20-coin guardrail
+// with room for failed or rejected orders.
 
-/** Birth: at least this much real SOL must sit in the curve. */
-const BIRTH_MIN_REAL_SOL = LAMPORTS_PER_SOL; // 1 SOL
+/** Entry: price must be up at least this much from its first print. */
+const ENTRY_MIN_GAIN_BPS = 3000; // +30%
+/** Entry: at least this much real SOL must sit in the curve. */
+const ENTRY_MIN_REAL_SOL = LAMPORTS_PER_SOL; // 1 SOL
 /** Target stake per coin (shrunk by the per-batch size cap). */
-const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 20n; // 0.05 SOL
+const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 10n; // 0.10 SOL
 /** Smallest buy worth the flat tx fee. Also the guardrail's round-trip floor. */
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
 /** Reject a fill worse than the decision-time price by more than this. */
@@ -51,26 +63,17 @@ const MAX_SLIPPAGE_BPS = 1000; // 10% (entries: fast movers)
 /** Exits must actually execute while the price is moving: looser. */
 const MAX_EXIT_SLIPPAGE_BPS = 2000; // 20% (exits)
 
-/** Entry: only coins first seen this recently (slots). Tight on purpose:
- * with only 5 position slots, a coin bought long after its birth is
- * bought mid-dump, not at birth. If no slot is free within this window
- * of the coin's birth, skip it for good. */
-const ENTRY_MAX_AGE_SLOTS = 150;
+/** Entry: only coins first seen this recently (slots). */
+const ENTRY_MAX_AGE_SLOTS = 1200;
+/** Book cap: stop entering after this many buy fills. */
+const MAX_TRADES = 24;
 
-/** Exit: no take-profit and no stop-loss. A hard stop-loss was tested
- * offline and cuts runners during dips; a take-profit caps the rare
- * 5-10x runners that pay for the losers. The trailing stop does all
- * the exiting: once the peak is at least this far above cost, sell
- * when the mark falls this far below its peak. */
-const TRAIL_ARM_BPS = 2000; // peak +20% over cost
-/** Exit: sell when the mark falls this far below its peak. */
-const TRAIL_DROP_BPS = 1500; // -15% off the peak
-/** Exit: give up on a flat position after this many slots held. Short
- * on purpose: losers bleed most of their value within minutes, and a
- * short clock keeps the 5 position slots turning over so entries land
- * near each coin's birth. Peaks arrive fast (median ~54 slots), so a
- * short clock rarely cuts a runner. */
-const MAX_HOLD_SLOTS = 300;
+/** Exit: bank the win once the mark is this far above cost. */
+const TAKE_PROFIT_BPS = 1200; // +12% over cost
+/** Exit: cut the loss once the mark is this far below cost. */
+const STOP_LOSS_BPS = 1000; // -10% under cost
+/** Exit: give up on a flat position after this many slots held. */
+const MAX_HOLD_SLOTS = 150;
 
 // ------------------------------------------------------------------ per-mint
 
@@ -270,13 +273,13 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     }
     const peak = t?.peakValue ?? 0n;
     const heldSlots = t !== undefined && t.heldSinceSlot > 0 ? batch.slot - t.heldSinceSlot : 0;
-    const peakUp = peak > 0n ? ((peak - cost) * 10_000n) / cost : 0n;
-    const offPeak = peak > 0n ? ((peak - value) * 10_000n) / peak : 0n;
-    const trailing = peakUp >= TRAIL_ARM_BPS && offPeak >= TRAIL_DROP_BPS;
+    const up = ((value - cost) * 10_000n) / cost; // bps vs cost, may be negative
+    const takeProfit = up >= TAKE_PROFIT_BPS;
+    const stopLoss = up <= -STOP_LOSS_BPS;
     const stale = heldSlots >= MAX_HOLD_SLOTS;
-    if (trailing || stale) {
+    if (takeProfit || stopLoss || stale) {
       if (free < txFee) continue; // keep enough cash for the exit's tx fee
-      const reason = trailing ? 'trailing' : 'stale';
+      const reason = takeProfit ? 'take-profit' : stopLoss ? 'stop-loss' : 'stale';
       const sell: SellInput = {
         side: 'sell',
         mint,
@@ -290,12 +293,15 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // ---- entries: buy every fresh coin at birth, one buy per coin.
+  // ---- entries: only coins that already ran +30%, one buy per coin,
+  // and only until the book cap is reached (fills + buys in flight).
   let slots = caps.max_open_positions - state.committedPositionCount();
   const pendingBuy = new Set<Pubkey>();
   for (const p of state.pending.values()) if (p.order.side === 'buy') pendingBuy.add(p.order.mint);
+  const bookFull = diagBuys + pendingBuy.size >= MAX_TRADES;
   for (const e of batch.events) {
     if (slots <= 0) break;
+    if (bookFull) break;
     if (e.event !== 'TradeEvent' && e.event !== 'CreateEvent') continue;
     const mint = e.mint;
     if (pendingBuy.has(mint)) continue;
@@ -305,7 +311,8 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     const t = trackFor(state, mint, batch.slot);
     if (t.stage !== 0) continue;
     if (batch.slot - t.firstSlot > ENTRY_MAX_AGE_SLOTS) continue;
-    if (curve.real_quote_reserves < BIRTH_MIN_REAL_SOL) continue;
+    if (curve.real_quote_reserves < ENTRY_MIN_REAL_SOL) continue;
+    if (gainBps(t, state, mint) < ENTRY_MIN_GAIN_BPS) continue;
     const cap = state.maxBuyLamports(mint);
     if (cap < MIN_BUY_LAMPORTS) continue;
     const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
