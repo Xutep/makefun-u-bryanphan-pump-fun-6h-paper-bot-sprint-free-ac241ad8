@@ -10,9 +10,12 @@
 // coin only after it proves real buying pressure — price up double digits
 // from its first print, several trades in, real SOL in the curve growing,
 // and buys outweighing sells — and we never chase a coin that already ran
-// away. Every position then rides with a take-profit, a stop-loss, a
+// away. Every position then rides with a wide take-profit, a stop-loss, a
 // trailing stop off its peak, and a max-hold clock, so a loser is cut and
-// a winner is banked while the freed slot goes to the next fresh coin.
+// a runner is banked while the freed slot goes to the next fresh coin.
+// Winners are allowed to run: the take-profit sits at +100% and the
+// trailing stop does most of the banking, because on pump.fun a few
+// runners pay for many small losers.
 //
 // Fees make small trades pointless: a round trip costs ~1.25% of value per
 // side in curve fees plus a flat 105,000-lamport tx fee per order, so the
@@ -37,32 +40,34 @@ const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 5n; // 0.20 SOL
 /** Smallest buy worth the flat tx fee. Also the guardrail's round-trip floor. */
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 50n; // 0.02 SOL
 /** Reject a fill worse than the decision-time price by more than this. */
-const MAX_SLIPPAGE_BPS = 500; // 5%
+const MAX_SLIPPAGE_BPS = 500; // 5% (entries)
+/** Exits must actually execute while the price is moving: looser. */
+const MAX_EXIT_SLIPPAGE_BPS = 2000; // 20% (exits)
 
 /** Entry: price must be up at least this much from its first print. */
-const ENTRY_MIN_GAIN_BPS = 1200; // +12%
+const ENTRY_MIN_GAIN_BPS = 2000; // +20%
 /** Entry: never chase a coin that already ran this far. */
-const ENTRY_MAX_GAIN_BPS = 6000; // +60%
+const ENTRY_MAX_GAIN_BPS = 5000; // +50%
 /** Entry: at least this many trades seen on the curve. */
-const ENTRY_MIN_TRADES = 5;
+const ENTRY_MIN_TRADES = 8;
 /** Entry: at least this much real SOL must sit in the curve. */
-const ENTRY_MIN_REAL_SOL = 2n * LAMPORTS_PER_SOL;
+const ENTRY_MIN_REAL_SOL = 4n * LAMPORTS_PER_SOL;
 /** Entry: at least this much buy-side SOL must have traded. */
-const ENTRY_MIN_BUY_SOL = LAMPORTS_PER_SOL; // 1 SOL
+const ENTRY_MIN_BUY_SOL = 2n * LAMPORTS_PER_SOL;
 /** Entry: buys must outweigh sells (buy SOL > sell SOL). */
-const ENTRY_BUY_SELL_NUM = 11n; // buy/sell ratio > 1.1
+const ENTRY_BUY_SELL_NUM = 13n; // buy/sell ratio > 1.3
 const ENTRY_BUY_SELL_DEN = 10n;
 /** Entry: only coins first seen this recently (slots). */
 const ENTRY_MAX_AGE_SLOTS = 2400;
 
 /** Exit: bank the win once the mark is this far above cost. */
-const TAKE_PROFIT_BPS = 3500; // +35% over cost
+const TAKE_PROFIT_BPS = 10_000; // +100% over cost: let runners run
 /** Exit: cut the loss once the mark is this far below cost. */
-const STOP_LOSS_BPS = 1200; // -12% under cost
+const STOP_LOSS_BPS = 1500; // -15% under cost
 /** Exit: once the peak is at least this far above cost, arm the trailer. */
-const TRAIL_ARM_BPS = 1500; // peak +15% over cost
+const TRAIL_ARM_BPS = 2500; // peak +25% over cost
 /** Exit: sell when the mark falls this far below its peak. */
-const TRAIL_DROP_BPS = 1000; // -10% off the peak
+const TRAIL_DROP_BPS = 2000; // -20% off the peak
 /** Exit: give up on a flat position after this many slots held. */
 const MAX_HOLD_SLOTS = 3600;
 
@@ -206,9 +211,12 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
 
   // ---- exits first: bank winners, cut losers, free slots for fresh coins.
   let free = state.freeCashLamports();
+  const pendingSell = new Set<Pubkey>();
+  for (const p of state.pending.values()) if (p.order.side === 'sell') pendingSell.add(p.order.mint);
   for (const [mint, pos] of state.positions) {
     const curve = state.curves.get(mint);
     if (curve === undefined || curve.complete) continue;
+    if (pendingSell.has(mint)) continue; // an exit is already in flight
     const t = tracks.get(mint);
     const value = markValue(state, mint, pos.token_amount);
     const cost = pos.cost_lamports;
@@ -233,7 +241,7 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
         side: 'sell',
         mint,
         token_amount: pos.token_amount,
-        max_slippage_bps: MAX_SLIPPAGE_BPS,
+        max_slippage_bps: MAX_EXIT_SLIPPAGE_BPS,
       };
       const id = state.clientId();
       sellReason.set(id, reason);
