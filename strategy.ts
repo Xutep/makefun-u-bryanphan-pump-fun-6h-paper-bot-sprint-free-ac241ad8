@@ -33,43 +33,55 @@ import {
   type SellInput,
 } from './vendor/makefun-bot.ts';
 
-// ------------------------------------------------------------------ tuning
+// Entry is staged: a small scout buy catches the wave early (the data
+// says a coin that runs +8% reaches +25% over that level two times in
+// three, and the move takes only a few slots), then a bigger confirm buy
+// pyramids only into coins that keep running. One scout per coin; the
+// confirm buy fires once, only while the scout position is held.
 
-/** Target stake per coin. The per-batch size cap may shrink it. */
-const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 5n; // 0.20 SOL
+/** Scout: price must be up at least this much from its first print. */
+const SCOUT_MIN_GAIN_BPS = 800; // +8%
+/** Scout: at least this many trades seen on the curve. */
+const SCOUT_MIN_TRADES = 3;
+/** Scout: at least this much real SOL must sit in the curve. */
+const SCOUT_MIN_REAL_SOL = LAMPORTS_PER_SOL; // 1 SOL
+/** Scout: buys must outweigh sells. */
+const SCOUT_BUY_SELL_NUM = 11n; // buy/sell ratio > 1.1
+const SCOUT_BUY_SELL_DEN = 10n;
+/** Scout stake (shrunk by the per-batch size cap when the curve is thin). */
+const SCOUT_STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 3n) / 100n; // 0.03 SOL
+
+/** Confirm: price must be up at least this much from its first print. */
+const CONFIRM_MIN_GAIN_BPS = 2500; // +25%
+/** Confirm: at least this much buy-side SOL must have traded. */
+const CONFIRM_MIN_BUY_SOL = 2n * LAMPORTS_PER_SOL;
+/** Confirm: at least this much real SOL must sit in the curve. */
+const CONFIRM_MIN_REAL_SOL = 4n * LAMPORTS_PER_SOL;
+/** Confirm stake. */
+const CONFIRM_STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 12n) / 100n; // 0.12 SOL
+
 /** Smallest buy worth the flat tx fee. Also the guardrail's round-trip floor. */
-const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 50n; // 0.02 SOL
+const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
 /** Reject a fill worse than the decision-time price by more than this. */
-const MAX_SLIPPAGE_BPS = 500; // 5% (entries)
+const MAX_SLIPPAGE_BPS = 1000; // 10% (entries: fast movers)
 /** Exits must actually execute while the price is moving: looser. */
 const MAX_EXIT_SLIPPAGE_BPS = 2000; // 20% (exits)
 
-/** Entry: price must be up at least this much from its first print. */
-const ENTRY_MIN_GAIN_BPS = 2000; // +20%
-/** Entry: never chase a coin that already ran this far. */
+/** Entry: never chase a coin that already ran this far (scout only). */
 const ENTRY_MAX_GAIN_BPS = 5000; // +50%
-/** Entry: at least this many trades seen on the curve. */
-const ENTRY_MIN_TRADES = 8;
-/** Entry: at least this much real SOL must sit in the curve. */
-const ENTRY_MIN_REAL_SOL = 4n * LAMPORTS_PER_SOL;
-/** Entry: at least this much buy-side SOL must have traded. */
-const ENTRY_MIN_BUY_SOL = 2n * LAMPORTS_PER_SOL;
-/** Entry: buys must outweigh sells (buy SOL > sell SOL). */
-const ENTRY_BUY_SELL_NUM = 13n; // buy/sell ratio > 1.3
-const ENTRY_BUY_SELL_DEN = 10n;
 /** Entry: only coins first seen this recently (slots). */
 const ENTRY_MAX_AGE_SLOTS = 2400;
 
 /** Exit: bank the win once the mark is this far above cost. */
-const TAKE_PROFIT_BPS = 10_000; // +100% over cost: let runners run
+const TAKE_PROFIT_BPS = 3000; // +30% over cost
 /** Exit: cut the loss once the mark is this far below cost. */
-const STOP_LOSS_BPS = 1500; // -15% under cost
+const STOP_LOSS_BPS = 1200; // -12% under cost
 /** Exit: once the peak is at least this far above cost, arm the trailer. */
-const TRAIL_ARM_BPS = 2500; // peak +25% over cost
+const TRAIL_ARM_BPS = 2000; // peak +20% over cost
 /** Exit: sell when the mark falls this far below its peak. */
-const TRAIL_DROP_BPS = 2000; // -20% off the peak
+const TRAIL_DROP_BPS = 1500; // -15% off the peak
 /** Exit: give up on a flat position after this many slots held. */
-const MAX_HOLD_SLOTS = 3600;
+const MAX_HOLD_SLOTS = 2400;
 
 // ------------------------------------------------------------------ per-mint
 
@@ -82,8 +94,8 @@ interface CoinTrack {
   /** SOL bought vs sold on this curve, from TradeEvents. */
   buySol: bigint;
   sellSol: bigint;
-  /** True once a buy was decided for this mint (one entry per coin). */
-  decided: boolean;
+  /** 0 = no buy yet, 1 = scout bought, 2 = confirm bought. */
+  stage: number;
   /** Slot the filled position first appeared (0 while not held). */
   heldSinceSlot: number;
   /** Best mark value of the held position, lamports. */
@@ -121,7 +133,7 @@ function trackFor(state: BotState, mint: Pubkey, slot: number): CoinTrack {
     firstSlot: slot,
     buySol: 0n,
     sellSol: 0n,
-    decided: false,
+    stage: 0,
     heldSinceSlot: 0,
     peakValue: 0n,
   };
@@ -249,42 +261,52 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // ---- entries: only fresh coins proving real buying pressure.
+  // ---- entries: a small scout buy early, then one bigger confirm buy
+  // into coins that keep running. A mint with a buy pending is skipped.
   let slots = caps.max_open_positions - state.committedPositionCount();
+  const pendingBuy = new Set<Pubkey>();
+  for (const p of state.pending.values()) if (p.order.side === 'buy') pendingBuy.add(p.order.mint);
   for (const e of batch.events) {
-    if (slots <= 0) break;
     if (e.event !== 'TradeEvent' && e.event !== 'CreateEvent') continue;
     const mint = e.mint;
-    if (state.positions.has(mint)) continue;
-    if ([...state.pending.values()].some((p) => p.order.side === 'buy' && p.order.mint === mint)) continue;
+    if (pendingBuy.has(mint)) continue;
     const curve = state.curves.get(mint);
     if (curve === undefined || curve.complete) continue;
     const t = trackFor(state, mint, batch.slot);
-    if (t.decided) continue;
-    if (batch.slot - t.firstSlot > ENTRY_MAX_AGE_SLOTS) {
-      t.decided = true; // too old to chase; never reconsider
-      continue;
-    }
-    if (curve.trades < ENTRY_MIN_TRADES) continue;
-    if (curve.real_quote_reserves < ENTRY_MIN_REAL_SOL) continue;
-    if (t.buySol < ENTRY_MIN_BUY_SOL) continue;
-    if (t.buySol * ENTRY_BUY_SELL_DEN <= t.sellSol * ENTRY_BUY_SELL_NUM) continue;
+    if (batch.slot - t.firstSlot > ENTRY_MAX_AGE_SLOTS) continue;
     const gain = gainBps(t, state, mint);
-    if (gain < ENTRY_MIN_GAIN_BPS || gain > ENTRY_MAX_GAIN_BPS) continue;
     const cap = state.maxBuyLamports(mint);
     if (cap < MIN_BUY_LAMPORTS) continue;
-    const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
-    if (free < amount + txFee) continue;
-    const buy: BuyInput = {
-      side: 'buy',
-      mint,
-      quote_lamports: amount,
-      max_slippage_bps: MAX_SLIPPAGE_BPS,
-    };
-    if (!push(buy)) break;
-    t.decided = true;
-    free -= amount + txFee;
-    slots -= 1;
+
+    if (t.stage === 0) {
+      // Scout: needs a free position slot and a young coin still in range.
+      if (slots <= 0) continue;
+      if (state.positions.has(mint)) continue;
+      if (gain < SCOUT_MIN_GAIN_BPS || gain > ENTRY_MAX_GAIN_BPS) continue;
+      if (curve.trades < SCOUT_MIN_TRADES) continue;
+      if (curve.real_quote_reserves < SCOUT_MIN_REAL_SOL) continue;
+      if (t.buySol * SCOUT_BUY_SELL_DEN <= t.sellSol * SCOUT_BUY_SELL_NUM) continue;
+      const amount = cap < SCOUT_STAKE_LAMPORTS ? cap : SCOUT_STAKE_LAMPORTS;
+      if (free < amount + txFee) continue;
+      const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      if (!push(buy)) break;
+      t.stage = 1;
+      pendingBuy.add(mint);
+      free -= amount + txFee;
+      slots -= 1;
+    } else if (t.stage === 1 && state.positions.has(mint)) {
+      // Confirm: only while the scout is held and the coin keeps running.
+      if (gain < CONFIRM_MIN_GAIN_BPS) continue;
+      if (t.buySol < CONFIRM_MIN_BUY_SOL) continue;
+      if (curve.real_quote_reserves < CONFIRM_MIN_REAL_SOL) continue;
+      const amount = cap < CONFIRM_STAKE_LAMPORTS ? cap : CONFIRM_STAKE_LAMPORTS;
+      if (free < amount + txFee) continue;
+      const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      if (!push(buy)) break;
+      t.stage = 2;
+      pendingBuy.add(mint);
+      free -= amount + txFee;
+    }
   }
 
   return orders;
