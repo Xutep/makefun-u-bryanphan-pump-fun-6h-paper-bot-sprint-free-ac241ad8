@@ -51,8 +51,11 @@ const MAX_SLIPPAGE_BPS = 1000; // 10% (entries: fast movers)
 /** Exits must actually execute while the price is moving: looser. */
 const MAX_EXIT_SLIPPAGE_BPS = 2000; // 20% (exits)
 
-/** Entry: only coins first seen this recently (slots). */
-const ENTRY_MAX_AGE_SLOTS = 2400;
+/** Entry: only coins first seen this recently (slots). Tight on purpose:
+ * with only 5 position slots, a coin bought long after its birth is
+ * bought mid-dump, not at birth. If no slot is free within this window
+ * of the coin's birth, skip it for good. */
+const ENTRY_MAX_AGE_SLOTS = 150;
 
 /** Exit: no take-profit and no stop-loss. A hard stop-loss was tested
  * offline and cuts runners during dips; a take-profit caps the rare
@@ -62,8 +65,12 @@ const ENTRY_MAX_AGE_SLOTS = 2400;
 const TRAIL_ARM_BPS = 2000; // peak +20% over cost
 /** Exit: sell when the mark falls this far below its peak. */
 const TRAIL_DROP_BPS = 1500; // -15% off the peak
-/** Exit: give up on a flat position after this many slots held. */
-const MAX_HOLD_SLOTS = 1200;
+/** Exit: give up on a flat position after this many slots held. Short
+ * on purpose: losers bleed most of their value within minutes, and a
+ * short clock keeps the 5 position slots turning over so entries land
+ * near each coin's birth. Peaks arrive fast (median ~54 slots), so a
+ * short clock rarely cuts a runner. */
+const MAX_HOLD_SLOTS = 300;
 
 // ------------------------------------------------------------------ per-mint
 
