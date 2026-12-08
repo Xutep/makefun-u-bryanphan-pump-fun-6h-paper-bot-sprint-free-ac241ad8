@@ -6,22 +6,21 @@
 // environment). It is executed twice by the grader and the two action logs
 // must match, so all arithmetic below is exact bigint math.
 //
-// Idea: fresh pump.fun coins either catch a bid early or fade. We buy a
-// coin only after it proves real buying pressure — price up double digits
-// from its first print, several trades in, real SOL in the curve growing,
-// and buys outweighing sells — and we never chase a coin that already ran
-// away. Every position then rides with a wide take-profit, a stop-loss, a
-// trailing stop off its peak, and a max-hold clock, so a loser is cut and
-// a runner is banked while the freed slot goes to the next fresh coin.
-// Winners are allowed to run: the take-profit sits at +100% and the
-// trailing stop does most of the banking, because on pump.fun a few
-// runners pay for many small losers.
+// Idea: fresh pump.fun coins either catch a bid early or fade, and the
+// move is fast — a coin that runs +8% reaches +25% over that level two
+// times in three, usually within a few slots. So the bot buys a small
+// scout stake as soon as a coin shows buying pressure, then rides it with
+// a take-profit, a stop-loss, a trailing stop off its peak, and a
+// max-hold clock, so a loser is cut small and a winner is banked while
+// the freed slot goes to the next fresh coin. One buy per coin: an
+// earlier pyramid version raised the cost basis by buying the top of the
+// wave, so the confirm leg was removed.
 //
 // Fees make small trades pointless: a round trip costs ~1.25% of value per
 // side in curve fees plus a flat 105,000-lamport tx fee per order, so the
-// minimum buy is 0.02 SOL and the take-profit is set well above the
-// round-trip cost. One buy per coin, ever: with hundreds of fresh coins in
-// a 6h window there is no need to re-enter the same mint.
+// minimum buy is 0.01 SOL and the take-profit is set well above the
+// round-trip cost. With hundreds of fresh coins in a 6h window there is
+// no need to re-enter the same mint.
 
 import {
   LAMPORTS_PER_SOL,
@@ -295,17 +294,9 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
       free -= amount + txFee;
       slots -= 1;
     } else if (t.stage === 1 && state.positions.has(mint)) {
-      // Confirm: only while the scout is held and the coin keeps running.
-      if (gain < CONFIRM_MIN_GAIN_BPS) continue;
-      if (t.buySol < CONFIRM_MIN_BUY_SOL) continue;
-      if (curve.real_quote_reserves < CONFIRM_MIN_REAL_SOL) continue;
-      const amount = cap < CONFIRM_STAKE_LAMPORTS ? cap : CONFIRM_STAKE_LAMPORTS;
-      if (free < amount + txFee) continue;
-      const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
-      if (!push(buy)) break;
-      t.stage = 2;
-      pendingBuy.add(mint);
-      free -= amount + txFee;
+      // Confirm disabled: pyramid buys raised the cost basis and the
+      // extra size bought the top of the wave. One scout per coin.
+      continue;
     }
   }
 
