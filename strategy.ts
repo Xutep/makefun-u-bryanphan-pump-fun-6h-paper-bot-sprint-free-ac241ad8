@@ -7,14 +7,15 @@
 // must match, so all arithmetic below is exact bigint math.
 //
 // Idea: fresh pump.fun coins either catch a bid early or fade, and the
-// move is fast — a coin that runs +8% reaches +25% over that level two
-// times in three, usually within a few slots. So the bot buys a small
-// scout stake as soon as a coin shows buying pressure, then rides it with
-// a take-profit, a stop-loss, a trailing stop off its peak, and a
-// max-hold clock, so a loser is cut small and a winner is banked while
-// the freed slot goes to the next fresh coin. One buy per coin: an
-// earlier pyramid version raised the cost basis by buying the top of the
-// wave, so the confirm leg was removed.
+// move is fast. Latency kills momentum-chasing: a fill lands 2 slots
+// after the decision, by which time the spike is over. So this bot buys
+// every fresh coin at birth, when the tape is quiet and the fill lands
+// near the bottom, and lets a trailing stop do all the exiting: once a
+// position peaks +20% over cost, it sells 15% off the peak, banking the
+// rare 5-10x runners that pay for the many small losers. There is no
+// take-profit (it would cap the runners) and no stop-loss (offline
+// testing showed it cuts runners during dips). Flat positions are given
+// up after a max-hold clock so the 5 position slots keep turning over.
 //
 // Fees make small trades pointless: a round trip costs ~1.25% of value per
 // side in curve fees plus a flat 105,000-lamport tx fee per order, so the
@@ -32,33 +33,17 @@ import {
   type SellInput,
 } from './vendor/makefun-bot.ts';
 
-// Entry is staged: a small scout buy catches the wave early (the data
-// says a coin that runs +8% reaches +25% over that level two times in
-// three, and the move takes only a few slots), then a bigger confirm buy
-// pyramids only into coins that keep running. One scout per coin; the
-// confirm buy fires once, only while the scout position is held.
+// Entry: buy every fresh coin at birth. The data says latency kills
+// momentum-chasing (a 2-slot fill turns a +7% edge into -2%), but buying
+// at birth lands the fill near the bottom on a quiet tape, and the
+// trailing stop then banks the runners. No gain filter, no trade-count
+// filter: the only gate is that the curve holds enough real SOL for the
+// per-batch size cap to allow a 0.01 SOL buy.
 
-/** Scout: price must be up at least this much from its first print. */
-const SCOUT_MIN_GAIN_BPS = 800; // +8%
-/** Scout: at least this many trades seen on the curve. */
-const SCOUT_MIN_TRADES = 3;
-/** Scout: at least this much real SOL must sit in the curve. */
-const SCOUT_MIN_REAL_SOL = LAMPORTS_PER_SOL; // 1 SOL
-/** Scout: buys must outweigh sells. */
-const SCOUT_BUY_SELL_NUM = 11n; // buy/sell ratio > 1.1
-const SCOUT_BUY_SELL_DEN = 10n;
-/** Scout stake (shrunk by the per-batch size cap when the curve is thin). */
-const SCOUT_STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 3n) / 100n; // 0.03 SOL
-
-/** Confirm: price must be up at least this much from its first print. */
-const CONFIRM_MIN_GAIN_BPS = 2500; // +25%
-/** Confirm: at least this much buy-side SOL must have traded. */
-const CONFIRM_MIN_BUY_SOL = 2n * LAMPORTS_PER_SOL;
-/** Confirm: at least this much real SOL must sit in the curve. */
-const CONFIRM_MIN_REAL_SOL = 4n * LAMPORTS_PER_SOL;
-/** Confirm stake. */
-const CONFIRM_STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 12n) / 100n; // 0.12 SOL
-
+/** Birth: at least this much real SOL must sit in the curve. */
+const BIRTH_MIN_REAL_SOL = LAMPORTS_PER_SOL; // 1 SOL
+/** Target stake per coin (shrunk by the per-batch size cap). */
+const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 20n; // 0.05 SOL
 /** Smallest buy worth the flat tx fee. Also the guardrail's round-trip floor. */
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
 /** Reject a fill worse than the decision-time price by more than this. */
@@ -66,21 +51,19 @@ const MAX_SLIPPAGE_BPS = 1000; // 10% (entries: fast movers)
 /** Exits must actually execute while the price is moving: looser. */
 const MAX_EXIT_SLIPPAGE_BPS = 2000; // 20% (exits)
 
-/** Entry: never chase a coin that already ran this far (scout only). */
-const ENTRY_MAX_GAIN_BPS = 5000; // +50%
 /** Entry: only coins first seen this recently (slots). */
 const ENTRY_MAX_AGE_SLOTS = 2400;
 
-/** Exit: bank the win once the mark is this far above cost. */
-const TAKE_PROFIT_BPS = 3000; // +30% over cost
-/** Exit: cut the loss once the mark is this far below cost. */
-const STOP_LOSS_BPS = 1200; // -12% under cost
-/** Exit: once the peak is at least this far above cost, arm the trailer. */
+/** Exit: no take-profit and no stop-loss. A hard stop-loss was tested
+ * offline and cuts runners during dips; a take-profit caps the rare
+ * 5-10x runners that pay for the losers. The trailing stop does all
+ * the exiting: once the peak is at least this far above cost, sell
+ * when the mark falls this far below its peak. */
 const TRAIL_ARM_BPS = 2000; // peak +20% over cost
 /** Exit: sell when the mark falls this far below its peak. */
 const TRAIL_DROP_BPS = 1500; // -15% off the peak
 /** Exit: give up on a flat position after this many slots held. */
-const MAX_HOLD_SLOTS = 2400;
+const MAX_HOLD_SLOTS = 1200;
 
 // ------------------------------------------------------------------ per-mint
 
@@ -238,16 +221,13 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     }
     const peak = t?.peakValue ?? 0n;
     const heldSlots = t !== undefined && t.heldSinceSlot > 0 ? batch.slot - t.heldSinceSlot : 0;
-    const up = ((value - cost) * 10_000n) / cost; // bps vs cost, may be negative
     const peakUp = peak > 0n ? ((peak - cost) * 10_000n) / cost : 0n;
     const offPeak = peak > 0n ? ((peak - value) * 10_000n) / peak : 0n;
-    const takeProfit = up >= TAKE_PROFIT_BPS;
-    const stopLoss = up <= -STOP_LOSS_BPS;
     const trailing = peakUp >= TRAIL_ARM_BPS && offPeak >= TRAIL_DROP_BPS;
     const stale = heldSlots >= MAX_HOLD_SLOTS;
-    if (takeProfit || stopLoss || trailing || stale) {
+    if (trailing || stale) {
       if (free < txFee) continue; // keep enough cash for the exit's tx fee
-      const reason = takeProfit ? 'take-profit' : stopLoss ? 'stop-loss' : trailing ? 'trailing' : 'stale';
+      const reason = trailing ? 'trailing' : 'stale';
       const sell: SellInput = {
         side: 'sell',
         mint,
@@ -260,44 +240,32 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // ---- entries: a small scout buy early, then one bigger confirm buy
-  // into coins that keep running. A mint with a buy pending is skipped.
+  // ---- entries: buy every fresh coin at birth, one buy per coin.
   let slots = caps.max_open_positions - state.committedPositionCount();
   const pendingBuy = new Set<Pubkey>();
   for (const p of state.pending.values()) if (p.order.side === 'buy') pendingBuy.add(p.order.mint);
   for (const e of batch.events) {
+    if (slots <= 0) break;
     if (e.event !== 'TradeEvent' && e.event !== 'CreateEvent') continue;
     const mint = e.mint;
     if (pendingBuy.has(mint)) continue;
+    if (state.positions.has(mint)) continue;
     const curve = state.curves.get(mint);
     if (curve === undefined || curve.complete) continue;
     const t = trackFor(state, mint, batch.slot);
+    if (t.stage !== 0) continue;
     if (batch.slot - t.firstSlot > ENTRY_MAX_AGE_SLOTS) continue;
-    const gain = gainBps(t, state, mint);
+    if (curve.real_quote_reserves < BIRTH_MIN_REAL_SOL) continue;
     const cap = state.maxBuyLamports(mint);
     if (cap < MIN_BUY_LAMPORTS) continue;
-
-    if (t.stage === 0) {
-      // Scout: needs a free position slot and a young coin still in range.
-      if (slots <= 0) continue;
-      if (state.positions.has(mint)) continue;
-      if (gain < SCOUT_MIN_GAIN_BPS || gain > ENTRY_MAX_GAIN_BPS) continue;
-      if (curve.trades < SCOUT_MIN_TRADES) continue;
-      if (curve.real_quote_reserves < SCOUT_MIN_REAL_SOL) continue;
-      if (t.buySol * SCOUT_BUY_SELL_DEN <= t.sellSol * SCOUT_BUY_SELL_NUM) continue;
-      const amount = cap < SCOUT_STAKE_LAMPORTS ? cap : SCOUT_STAKE_LAMPORTS;
-      if (free < amount + txFee) continue;
-      const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
-      if (!push(buy)) break;
-      t.stage = 1;
-      pendingBuy.add(mint);
-      free -= amount + txFee;
-      slots -= 1;
-    } else if (t.stage === 1 && state.positions.has(mint)) {
-      // Confirm disabled: pyramid buys raised the cost basis and the
-      // extra size bought the top of the wave. One scout per coin.
-      continue;
-    }
+    const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
+    if (free < amount + txFee) continue;
+    const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    if (!push(buy)) break;
+    t.stage = 1;
+    pendingBuy.add(mint);
+    free -= amount + txFee;
+    slots -= 1;
   }
 
   return orders;
