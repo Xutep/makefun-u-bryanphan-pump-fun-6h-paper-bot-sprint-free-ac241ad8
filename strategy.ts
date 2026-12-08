@@ -138,11 +138,34 @@ function trackFor(state: BotState, mint: Pubkey, slot: number): CoinTrack {
 interface BuyFill { cost: bigint; tokens: bigint }
 const buyFills = new Map<Pubkey, BuyFill>();
 const sellReason = new Map<string, string>();
+/** Decision-time price (virtual SOL per token) recorded under the order's client_id. */
+const decisionPrice = new Map<string, { num: bigint; den: bigint }>();
 const reasonStats = new Map<string, { n: number; pnl: bigint; wins: number }>();
 const rejectStats = new Map<string, number>();
+/** Fill-vs-decision price slippage buckets, in percent. */
+const buySlip = new Map<string, number>();
+const sellSlip = new Map<string, number>();
 let diagFills = 0;
 let diagBuys = 0;
 let diagSells = 0;
+
+function slipBucket(ratio: number): string {
+  // ratio = fill price / decision price; >1 means the fill was worse for a buy.
+  const pct = (ratio - 1) * 100;
+  if (pct < -5) return '<-5%';
+  if (pct < 0) return '-5..0%';
+  if (pct < 5) return '0..+5%';
+  if (pct < 10) return '+5..+10%';
+  if (pct < 20) return '+10..+20%';
+  return '>+20%';
+}
+
+/** Record a decision-time price for an order id (call before pushing it). */
+export function noteDecision(clientId: string, mint: Pubkey, state: BotState): void {
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.virtual_token_reserves === 0n) return;
+  decisionPrice.set(clientId, { num: curve.virtual_quote_reserves, den: curve.virtual_token_reserves });
+}
 
 /** Fold fills into the diagnostics counters. Call once per batch. */
 export function noteFills(batch: Batch): void {
@@ -153,9 +176,16 @@ export function noteFills(batch: Batch): void {
       continue;
     }
     if (f.status !== 'filled') continue;
+    const dec = decisionPrice.get(f.client_id);
     if (f.side === 'buy') {
       diagBuys += 1;
       buyFills.set(f.mint, { cost: BigInt(f.quote_lamports), tokens: BigInt(f.token_amount) });
+      if (dec !== undefined && BigInt(f.token_amount) > 0n) {
+        const fillPrice = Number(BigInt(f.quote_lamports)) / Number(BigInt(f.token_amount));
+        const decPrice = Number(dec.num) / Number(dec.den);
+        const b = slipBucket(fillPrice / decPrice);
+        buySlip.set(b, (buySlip.get(b) ?? 0) + 1);
+      }
     } else {
       diagSells += 1;
       const buy = buyFills.get(f.mint);
@@ -164,6 +194,12 @@ export function noteFills(batch: Batch): void {
       if (buy !== undefined && buy.tokens > 0n) {
         const sold = BigInt(f.token_amount);
         pnl = BigInt(f.quote_lamports) - (buy.cost * sold) / buy.tokens;
+      }
+      if (dec !== undefined && BigInt(f.token_amount) > 0n) {
+        const fillPrice = Number(BigInt(f.quote_lamports)) / Number(BigInt(f.token_amount));
+        const decPrice = Number(dec.num) / Number(dec.den);
+        const b = slipBucket(fillPrice / decPrice);
+        sellSlip.set(b, (sellSlip.get(b) ?? 0) + 1);
       }
       const s = reasonStats.get(reason) ?? { n: 0, pnl: 0n, wins: 0 };
       s.n += 1;
@@ -183,6 +219,12 @@ export function printDiagnostics(): void {
   for (const [reason, n] of [...rejectStats.entries()].sort((a, b) => b[1] - a[1])) {
     lines.push(`rejected ${reason}: ${n}`);
   }
+  const slipLine = (name: string, m: Map<string, number>): void => {
+    const order = ['<-5%', '-5..0%', '0..+5%', '+5..+10%', '+10..+20%', '>+20%'];
+    lines.push(`${name} fill-vs-decision: ${order.map((k) => `${k}=${m.get(k) ?? 0}`).join(' ')}`);
+  };
+  slipLine('buy', buySlip);
+  slipLine('sell', sellSlip);
   console.error(lines.join('\n'));
 }
 
@@ -243,6 +285,7 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
       };
       const id = state.clientId();
       sellReason.set(id, reason);
+      noteDecision(id, mint, state);
       if (push({ ...sell, client_id: id })) free -= txFee;
     }
   }
@@ -268,7 +311,9 @@ export function decideOrders(state: BotState, batch: Batch): OrderInput[] {
     const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
     if (free < amount + txFee) continue;
     const buy: BuyInput = { side: 'buy', mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS };
-    if (!push(buy)) break;
+    const buyId = state.clientId();
+    noteDecision(buyId, mint, state);
+    if (!push({ ...buy, client_id: buyId })) break;
     t.stage = 1;
     pendingBuy.add(mint);
     free -= amount + txFee;
