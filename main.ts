@@ -6,10 +6,13 @@
 // owns the wire through the vendored SDK shim.
 
 import { runBot } from './vendor/makefun-bot.ts';
-import { decideOrders } from './strategy.ts';
+import { decideOrders, printDiagnostics } from './strategy.ts';
 
 await runBot({
   onBatch(state, batch) {
     return decideOrders(state, batch);
+  },
+  onDone() {
+    printDiagnostics();
   },
 });
